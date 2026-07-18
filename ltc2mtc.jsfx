@@ -1,0 +1,334 @@
+desc:LTC to MTC converter (LTC2MTC)
+//tags: MIDI sync timecode
+//author: reaperLTCtoMTC
+
+// Decodes SMPTE LTC (linear timecode) from the track's audio in real time and
+// emits MTC (MIDI time code) quarter-frame messages on the track's MIDI
+// output. Route the track's MIDI hardware output to a virtual MIDI port
+// (e.g. loopMIDI) and point grandMA3 onPC's MTC input at that port.
+//
+// The algorithm is validated by the reference implementation in
+// test/verify_decode.py (same repository).
+
+slider1:rate_sel=0<0,5,1{Auto,24,25,29.97 DF,29.97 ND,30}>Frame rate
+slider2:chan_sel=0<0,2,1{Left,Right,L+R}>LTC input channel
+slider3:thresh_db=-30<-60,-6,1>Detection threshold (dB)
+slider4:freewheel=4<0,30,1>Freewheel (frames)
+slider5:offset_fr=0<-25,25,1>MTC offset (frames)
+slider6:audio_out=0<0,1,1{Mute LTC,Pass through}>Audio output
+
+in_pin:LTC left
+in_pin:LTC right
+out_pin:out left
+out_pin:out right
+
+@init
+// ---- memory layout ----
+BITS  = 0;    // 80-slot bit shift register, BITS[79] = newest bit
+SYNCP = 100;  // 16-slot sync word pattern
+SYSEX = 120;  // 10-byte full-frame sysex scratch buffer
+
+// LTC sync word, bits 64..79 in transmission order: 0011 1111 1111 1101
+i_ = 0;
+loop(16, SYNCP[i_] = (i_ >= 2 && i_ <= 13) || i_ == 15; i_ += 1);
+
+LOCK_NONE = 0; LOCK_SYNC = 1; LOCK_RUN = 2;
+
+function reset_decoder() (
+  pol = 0; last_edge = -1;
+  bitp = srate / 2000;      // bit period estimate; assume 25 fps until measured
+  half_pending = 0; half_len = 0;
+  nbits = 0;
+  last_sync_n = -1; rate_hits = 0;
+  lock = LOCK_NONE;
+  qf_piece = 0;
+);
+
+// fam: 24, 25 or 30. dfflag only meaningful for fam==30.
+// exact30: 1 = true 30 fps period, 0 = 29.97 period (auto mode / 29.97 forced)
+function apply_rate_family(fam, dfflag, exact30) (
+  fam == 30 ? (
+    nominal_fps = 30;
+    drop_frame = dfflag;
+    rate_code = dfflag ? 2 : 3;
+    frame_period = exact30 ? srate / 30 : srate * 1001 / 30000;
+  ) : (
+    nominal_fps = fam;
+    drop_frame = 0;
+    rate_code = fam == 24 ? 0 : 1;
+    frame_period = srate / fam;
+  );
+);
+
+// timecode label <-> linear frame index (handles 29.97 drop-frame labels)
+function tc_to_index(h, m, s, f) local(total_min) (
+  drop_frame ? (
+    total_min = h * 60 + m;
+    30 * (60 * total_min + s) + f - 2 * (total_min - floor(total_min / 10))
+  ) : (
+    (h * 3600 + m * 60 + s) * nominal_fps + f
+  );
+);
+
+// writes result to lt_h, lt_m, lt_s, lt_f
+function index_to_tc(idx) local(t block rem rem2 minute within) (
+  drop_frame ? (
+    block = floor(idx / 17982);
+    rem = idx - block * 17982;
+    rem < 1800 ? (
+      minute = block * 10;
+      lt_s = floor(rem / 30); lt_f = rem - lt_s * 30;
+    ) : (
+      rem2 = rem - 1800;
+      minute = block * 10 + 1 + floor(rem2 / 1798);
+      within = rem2 - floor(rem2 / 1798) * 1798 + 2;
+      lt_s = floor(within / 30); lt_f = within - lt_s * 30;
+    );
+    lt_h = floor(minute / 60) % 24; lt_m = minute % 60;
+  ) : (
+    lt_f = idx % nominal_fps;
+    t = floor(idx / nominal_fps);
+    lt_h = floor(t / 3600) % 24;
+    lt_m = floor(t / 60) % 60;
+    lt_s = t % 60;
+  );
+);
+
+function send_full_frame(idx) (
+  index_to_tc(idx);
+  SYSEX[0] = $xF0; SYSEX[1] = $x7F; SYSEX[2] = $x7F;
+  SYSEX[3] = $x01; SYSEX[4] = $x01;
+  SYSEX[5] = lt_h + rate_code * 32;
+  SYSEX[6] = lt_m; SYSEX[7] = lt_s; SYSEX[8] = lt_f;
+  SYSEX[9] = $xF7;
+  midisend_buf(block_pos, SYSEX, 10);
+);
+
+function hard_resync(anchor_index) (
+  lock = LOCK_RUN;
+  qf_piece = 0;
+  qf_next_index = anchor_index + offset_fr;
+  qf_next_index < 0 ? qf_next_index = 0;
+  next_qf_n = sample_n;
+  send_full_frame(qf_next_index);
+  full_count += 1;
+);
+
+function emit_qf() local(data) (
+  qf_piece == 0 ? (
+    index_to_tc(qf_next_index);
+    qf_h = lt_h; qf_m = lt_m; qf_s = lt_s; qf_f = lt_f;
+  );
+  data =
+    qf_piece == 0 ? qf_f & 15 :
+    qf_piece == 1 ? floor(qf_f / 16) :
+    qf_piece == 2 ? qf_s & 15 :
+    qf_piece == 3 ? floor(qf_s / 16) :
+    qf_piece == 4 ? qf_m & 15 :
+    qf_piece == 5 ? floor(qf_m / 16) :
+    qf_piece == 6 ? qf_h & 15 :
+                    floor(qf_h / 16) + rate_code * 2;
+  midisend(block_pos, $xF1, qf_piece * 16 + data);
+  qf_piece += 1;
+  next_qf_n += frame_period * 0.25;
+  qf_piece == 8 ? (
+    qf_piece = 0;
+    qf_next_index += 2;
+  );
+);
+
+// A complete frame was just decoded (sync word ended at current sample).
+function on_frame(h, m, s, f, df_flag) local(period fps fam err decoded anchor ideal) (
+  // -- frame rate: measured from sync-to-sync period, or forced by slider --
+  last_sync_n >= 0 ? (
+    period = sample_n - last_sync_n;
+    rate_sel > 0 ? (
+      rate_sel == 1 ? apply_rate_family(24, 0, 1) :
+      rate_sel == 2 ? apply_rate_family(25, 0, 1) :
+      rate_sel == 3 ? apply_rate_family(30, 1, 0) :
+      rate_sel == 4 ? apply_rate_family(30, 0, 0) :
+                      apply_rate_family(30, 0, 1);
+      rate_hits += 1;
+    ) : (
+      fps = srate / period;
+      fam = abs(fps - 24) < abs(fps - 25) ? 24 : abs(fps - 25) < abs(fps - 30) ? 25 : 30;
+      abs(fps - fam) / fam < 0.03 ? (
+        fam == nominal_fps ? rate_hits += 1 : (
+          apply_rate_family(fam, df_flag, 0);
+          rate_hits = 1;
+        );
+        // true up the period against the measured signal (also absorbs
+        // the 29.97-vs-30 ambiguity in auto mode)
+        rate_hits >= 2 && abs(period - frame_period) < 0.02 * frame_period ? (
+          frame_period += 0.05 * (period - frame_period);
+        );
+      );
+    );
+  );
+  last_sync_n = sample_n;
+
+  rate_hits < 2 ? (
+    lock == LOCK_NONE ? lock = LOCK_SYNC;
+  ) : f < nominal_fps ? (
+    decoded = tc_to_index(h, m, s, f);
+    disp_h = h; disp_m = m; disp_s = s; disp_f = f; disp_valid = 1;
+    anchor = decoded + 1;  // frame N just ended; N+1 starts now
+
+    lock != LOCK_RUN ? (
+      hard_resync(anchor);
+    ) : (
+      // ideal time of the NEXT scheduled qf piece given this anchor;
+      // qf_next_index belongs to the current cycle's piece 0, so add the
+      // piece offset when mid-cycle
+      ideal = sample_n + (qf_next_index - (anchor + offset_fr)) * frame_period
+              + qf_piece * frame_period * 0.25;
+      err = ideal - next_qf_n;
+      abs(err) > 1.5 * frame_period ? (
+        hard_resync(anchor);
+      ) : (
+        next_qf_n += max(-2, min(2, 0.2 * err));
+      );
+    );
+  );
+);
+
+function push_bit(b) local(i match) (
+  i = 0;
+  loop(79, BITS[i] = BITS[i + 1]; i += 1);
+  BITS[79] = b;
+  nbits < 80 ? nbits += 1;
+  nbits >= 80 ? (
+    match = 1; i = 0;
+    while(match && i < 16) (
+      BITS[64 + i] != SYNCP[i] ? match = 0;
+      i += 1;
+    );
+    match ? (
+      // BCD parse (bit positions per SMPTE 12M, LSB first)
+      p_f = BITS[0] + BITS[1]*2 + BITS[2]*4 + BITS[3]*8 + 10*(BITS[8] + BITS[9]*2);
+      p_s = BITS[16] + BITS[17]*2 + BITS[18]*4 + BITS[19]*8 + 10*(BITS[24] + BITS[25]*2 + BITS[26]*4);
+      p_m = BITS[32] + BITS[33]*2 + BITS[34]*4 + BITS[35]*8 + 10*(BITS[40] + BITS[41]*2 + BITS[42]*4);
+      p_h = BITS[48] + BITS[49]*2 + BITS[50]*4 + BITS[51]*8 + 10*(BITS[56] + BITS[57]*2);
+      p_f <= 29 && p_s <= 59 && p_m <= 59 && p_h <= 23 ? (
+        on_frame(p_h, p_m, p_s, p_f, BITS[10]);
+      );
+    );
+  );
+);
+
+function on_edge() local(iv) (
+  last_edge < 0 ? (
+    last_edge = sample_n;
+  ) : (
+    iv = sample_n - last_edge;
+    last_edge = sample_n;
+    iv > 1.5 * bitp ? (
+      nbits = 0; half_pending = 0;         // gap in the bit stream
+    ) : iv > 0.75 * bitp ? (
+      half_pending ? (
+        half_pending = 0; nbits = 0;       // bit slip, resync on next zeros
+      ) : (
+        bitp += 0.05 * (iv - bitp);
+        push_bit(0);
+      );
+    ) : (
+      half_pending ? (
+        half_pending = 0;
+        bitp += 0.05 * (iv + half_len - bitp);
+        push_bit(1);
+      ) : (
+        half_pending = 1; half_len = iv;
+      );
+    );
+  );
+);
+
+reset_decoder();
+nominal_fps = 0; frame_period = 0; rate_code = 0; drop_frame = 0;
+sample_n = 0; block_pos = 0; full_count = 0;
+disp_h = disp_m = disp_s = disp_f = 0; disp_valid = 0;
+disp_level = 0;
+thr = 10 ^ (thresh_db / 20);
+
+@slider
+thr = 10 ^ (thresh_db / 20);
+// force rate reacquisition when the mode changes
+rate_sel != prev_rate_sel ? (
+  prev_rate_sel = rate_sel;
+  rate_hits = 0;
+  lock == LOCK_RUN ? lock = LOCK_SYNC;
+);
+
+@block
+block_pos = 0;
+
+@sample
+x = chan_sel == 0 ? spl0 : chan_sel == 1 ? spl1 : (spl0 + spl1) * 0.5;
+disp_level = max(abs(x), disp_level * 0.9998);
+
+pol >= 0 && x < -thr ? ( on_edge(); pol = -1; ) :
+pol <= 0 && x >  thr ? ( on_edge(); pol =  1; );
+
+// signal loss -> freewheel window -> stop MTC
+lock == LOCK_RUN && last_edge >= 0 ? (
+  sample_n - last_edge > (2 + freewheel) * 80 * bitp ? (
+    // rate_hits is kept, so a valid sync after the dropout relocks quickly
+    lock = LOCK_NONE;
+    nbits = 0; half_pending = 0;
+  );
+);
+
+// quarter-frame scheduler
+while(lock == LOCK_RUN && sample_n >= next_qf_n) ( emit_qf(); );
+
+audio_out == 0 ? ( spl0 = 0; spl1 = 0; );
+
+sample_n += 1;
+block_pos += 1;
+
+@gfx 400 130
+gfx_clear = $x101010;
+freewheeling = lock == LOCK_RUN && last_edge >= 0 && sample_n - last_edge > 2 * 80 * bitp;
+
+// status lamp + text
+lock == LOCK_RUN && !freewheeling ? ( st_r = 0.2; st_g = 0.9; st_b = 0.3; ) :
+lock == LOCK_RUN ?                  ( st_r = 0.95; st_g = 0.75; st_b = 0.1; ) :
+lock == LOCK_SYNC ?                 ( st_r = 0.95; st_g = 0.75; st_b = 0.1; ) :
+                                    ( st_r = 0.9; st_g = 0.25; st_b = 0.2; );
+
+gfx_setfont(1, "Courier New", min(gfx_w / 7, gfx_h * 0.45), 'b');
+gfx_r = st_r; gfx_g = st_g; gfx_b = st_b;
+gfx_x = 12; gfx_y = 10;
+disp_valid ? (
+  gfx_printf("%02d:%02d:%02d:%02d", disp_h, disp_m, disp_s, disp_f);
+) : (
+  gfx_printf("--:--:--:--");
+);
+
+gfx_setfont(2, "Arial", max(12, gfx_h * 0.14));
+gfx_x = 12; gfx_y = gfx_h - gfx_texth * 2 - 8;
+gfx_r = gfx_g = gfx_b = 0.8;
+nominal_fps > 0 ? (
+  rate_code == 0 ? gfx_printf("24 fps") :
+  rate_code == 1 ? gfx_printf("25 fps") :
+  rate_code == 2 ? gfx_printf("29.97 fps drop") :
+                   gfx_printf("30/29.97 fps");
+  rate_sel == 0 ? gfx_printf(" (auto)");
+) : (
+  gfx_printf("rate: --");
+);
+
+gfx_x = gfx_w * 0.45;
+gfx_r = st_r; gfx_g = st_g; gfx_b = st_b;
+lock == LOCK_RUN && !freewheeling ? gfx_printf("LOCK  >> MTC") :
+lock == LOCK_RUN ?                  gfx_printf("FREEWHEEL") :
+lock == LOCK_SYNC ?                 gfx_printf("LOCKING...") :
+                                    gfx_printf("NO SIGNAL");
+
+// input level bar
+gfx_x = 12; gfx_y = gfx_h - gfx_texth - 4;
+gfx_r = gfx_g = gfx_b = 0.5;
+gfx_printf("in ");
+lvl_w = (gfx_w - gfx_x - 16) * min(1, disp_level);
+gfx_r = 0.3; gfx_g = 0.7; gfx_b = 0.9;
+gfx_rect(gfx_x, gfx_y + 3, lvl_w, gfx_texth - 6);

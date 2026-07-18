@@ -1,0 +1,20 @@
+<REAPER_PROJECT 0.1 "7.0" 1752845000
+  <TRACK
+    NAME "LTC (00:59:50:00 @ 25fps)"
+    MAINSEND 0 0
+    <FXCHAIN
+      SHOW 1
+      <JS ltc2mtc.jsfx ""
+      >
+    >
+    <ITEM
+      POSITION 0
+      LENGTH 30
+      LOOP 0
+      NAME "ltc_25fps.wav"
+      <SOURCE WAVE
+        FILE "ltc_25fps.wav"
+      >
+    >
+  >
+>
